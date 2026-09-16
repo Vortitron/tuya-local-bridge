@@ -674,11 +674,22 @@ def create_app(
         """
         chosen = set(request.form.getlist("device"))
         if not chosen:
-            return redirect(url_for("index"))
+            # A bare redirect back to "/" here is indistinguishable from the
+            # button doing nothing at all -- worth a line in the log, and a
+            # page that says so, rather than a silent no-op.
+            logger.info("convert/confirm posted with no device selected")
+            return page(_render_confirm([]), "Nothing selected")
 
         lan_devices, _flows, converted = discovery()
         result = reconcile(cloud_inventory(), lan_devices, already_converted=converted)
         picked = [m for m in result.matched if m.id in chosen]
+        if not picked:
+            logger.info(
+                "convert/confirm posted %d device id(s) not found among matched "
+                "devices: %s",
+                len(chosen),
+                ", ".join(sorted(chosen)),
+            )
 
         return page(_render_confirm(picked), "Before we start")
 
@@ -1728,15 +1739,38 @@ def _render_status(
         )
 
     if result.matched:
+        no_flow = [m for m in result.matched if not flows.get(m.id)]
         rows = "".join(
             f'<tr><td><input type="checkbox" name="device" value="{_esc(m.id)}" '
-            f'{"" if flows.get(m.id) else "disabled"}></td>'
+            + (
+                'disabled title="No pending discovery flow for this device in '
+                "Home Assistant, so there is nothing to convert yet -- "
+                "tuya-local has to see it broadcast again first. Restarting "
+                "the device (or the tuya-local integration) usually brings "
+                'the flow back within a minute or two."'
+                if not flows.get(m.id)
+                else ""
+            )
+            + "></td>"
             f"<td>{_esc(m.cloud.name)}</td>"
             f"<td><code>{_esc(m.lan.ip)}</code></td>"
             f"<td><code>{_esc(m.id)}</code></td>"
             f'<td class="muted">{_esc(m.cloud.category)}</td></tr>'
             for m in result.matched
         )
+        if no_flow:
+            names = ", ".join(_esc(m.cloud.name) for m in no_flow[:6])
+            more = f" and {len(no_flow) - 6} more" if len(no_flow) > 6 else ""
+            parts.append(
+                '<div class="note"><b>Some devices cannot be converted yet.</b> '
+                f"{names}{more} matched your account but Home Assistant has no "
+                "pending tuya-local discovery flow for them, which is what "
+                "conversion continues -- so their checkbox is disabled rather "
+                "than a click that would silently do nothing. Power-cycling "
+                "the device, or restarting the tuya-local integration, makes "
+                "it broadcast again and the flow should reappear within a "
+                "minute or two.</div>"
+            )
         parts.append(
             '<h2>Ready to convert</h2><form method="post" action="' + _u("convert_confirm") + '">'
             f'<div class="card wrap"><table>'

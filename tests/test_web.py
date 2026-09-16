@@ -33,6 +33,16 @@ def test_a_device_without_a_flow_cannot_be_selected():
     assert "disabled" in html
 
 
+def test_a_disabled_checkbox_explains_why():
+    # A disabled checkbox with no explanation reads as broken, not as
+    # "not ready yet" -- see the GitHub issue reporting exactly that.
+    result = reconcile([cloud()], [lan()])
+    html = _render_status(result, {}, [])
+
+    assert "cannot be converted yet" in html
+    assert "no pending tuya-local discovery flow" in html.lower()
+
+
 def test_key_rotation_is_called_out_prominently():
     result = reconcile([cloud()], [lan()])
     html = _render_status(result, {"abc": "flow1"}, ["abc"])

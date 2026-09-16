@@ -1,6 +1,6 @@
 ---
 name: Tuya Local Bridge
-version: "0.1.29"
+version: "0.1.30"
 slug: tuya_local_bridge
 description: >-
   Find the local keys for your Tuya devices and move them to local control,
@@ -12,10 +12,15 @@ arch:
   - amd64
 init: false
 
-# Ingress puts the UI inside the Home Assistant sidebar, so no port is exposed
-# and Home Assistant handles authentication. The port is left unset: 8099 is
-# the Supervisor default, and declaring it again is a lint error.
+# Ingress puts the UI inside the Home Assistant sidebar, so no port needs to
+# be exposed to the user and Home Assistant handles authentication. But this
+# add-on also sets host_network below, which binds straight to a host port
+# rather than an isolated container one -- a fixed 8099 collided with
+# Zigbee2MQTT, which defaults to the same port. ingress_port: 0 tells
+# Supervisor to pick a free host port instead and hand it back to us (see
+# run.sh), which is the documented fix for exactly this host-network case.
 ingress: true
+ingress_port: 0
 panel_icon: mdi:lan-connect
 panel_title: Tuya Local
 

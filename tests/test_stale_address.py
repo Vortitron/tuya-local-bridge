@@ -133,9 +133,16 @@ def test_the_button_asks_before_it_writes(rig):
     assert 'action="/convert"' in body, "and offer the way through"
 
 
-def test_confirming_nothing_goes_back(rig):
+def test_confirming_nothing_says_so(rig):
+    """A silent redirect back to "/" is indistinguishable from a dead button.
+
+    Say so on the page instead -- see the GitHub issue about the "Convert
+    selected" button appearing to do nothing.
+    """
     client, _ = rig
-    assert client.post("/convert/confirm", data={}).status_code == 302
+    response = client.post("/convert/confirm", data={})
+    assert response.status_code == 200
+    assert b"Nothing selected" in response.data
 
 
 def test_a_slow_conversion_shows_that_it_is_working(rig):
