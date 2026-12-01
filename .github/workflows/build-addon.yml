@@ -8,6 +8,11 @@ name: Build add-on
 # When one stalled the install hung at 0% with no error, survived a Home
 # Assistant restart (add-on jobs belong to the Supervisor, not Core), and left
 # the box unresponsive. That is not something to hand to strangers.
+#
+# Uses home-assistant/builder's build-image action. The old all-in-one
+# `home-assistant/builder` action is deprecated: its last release (2026.02.1)
+# pins cosign v2.5.3, which the cosign installer now refuses, so 0.1.31's
+# build failed before it reached the Dockerfile.
 
 on:
   push:
@@ -16,13 +21,17 @@ on:
       - "addon/**"
       - "tuya_local_bridge/**"
       - "pyproject.toml"
+      - ".github/workflows/build-addon.yml"
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Native runners per architecture: no QEMU, and the arm one is free for
+    # public repositories.
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
+      id-token: write # cosign signs with the workflow's OIDC identity
       packages: write
 
     strategy:
@@ -33,22 +42,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Log in to the container registry
-        uses: docker/login-action@v3
+      # PyYAML is not on every runner image (the arm one in particular).
+      - uses: actions/setup-python@v5
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          python-version: "3.12"
+      - run: python -m pip install --quiet pyyaml
 
-      # The builder reads the image name and version straight out of
-      # addon/config.yaml, so those stay the single source of truth.
-      # Pinned to a tag that has a matching builder image published. A newer
-      # tag can exist without one -- 2026.06.0 does -- and the pull then fails
-      # with "manifest unknown" before the build starts.
+      # addon/config.yaml and addon/build.yaml stay the single source of truth
+      # for the version, the image name and the base image.
+      - name: Read the add-on's own description
+        id: addon
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import os, yaml
+          arch = os.environ["ARCH"]
+          config = yaml.safe_load(open("addon/config.yaml"))
+          build = yaml.safe_load(open("addon/build.yaml"))
+          print(f"version={config['version']}")
+          print(f"image={config['image'].replace('{arch}', arch)}")
+          print(f"build_from={build['build_from'][arch]}")
+          EOF
+
       - name: Build ${{ matrix.arch }}
-        uses: home-assistant/builder@2026.02.1
+        uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          args: |
-            --${{ matrix.arch }} \
-            --target /data/addon \
-            --addon
+          arch: ${{ matrix.arch }}
+          context: addon
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          image: ${{ steps.addon.outputs.image }}
+          image-tags: |
+            ${{ steps.addon.outputs.version }}
+            latest
+          version: ${{ steps.addon.outputs.version }}
+          build-args: |
+            BUILD_FROM=${{ steps.addon.outputs.build_from }}
+          labels: |
+            io.hass.type=addon
+            io.hass.name=Tuya Local Bridge
+          push: "true"
+          # A version already published is never overwritten: installs that
+          # pulled it keep getting exactly what they got.
+          skip-existing: ${{ steps.addon.outputs.version }}
