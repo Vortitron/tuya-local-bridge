@@ -241,3 +241,121 @@ def test_a_reload_that_fails_does_not_undo_the_repair():
             raise RuntimeError("boom")
 
     assert repair(Stubborn({"type": "create_entry"}), drift_fixture()) == "repaired"
+
+
+# ── the baseline is the entry, not the store ───────────────────────────────
+
+
+def test_a_move_the_store_has_already_seen_is_still_drift(tmp_path):
+    """GamlaBio, December 2026: three bulbs unavailable for weeks, auto-heal on.
+
+    A bulb moved .171 -> .172. One heal pass tried, failed ("connection"), and
+    then folded the scan into the store anyway; every page load does the same.
+    From then on the store said .172, the scan said .172, and detect_drift
+    reported nothing while the entry still pointed at .171.
+    """
+    store = store_with(tmp_path, ip="192.168.1.172")  # store already caught up
+    (drift,) = detect_drift(
+        [CloudDevice(id="abc", name="bulb", local_key="k1")],
+        [LanDevice(id="abc", ip="192.168.1.172", version="3.3")],
+        store,
+        ENTRIES,
+        configured={"abc": {"host": "192.168.1.171", "local_key": "k1",
+                            "protocol_version": "3.3"}},
+    )
+    assert drift.kinds == [DRIFT_ADDRESS]
+    assert "192.168.1.171 -> 192.168.1.172" in drift.describe()
+
+
+def test_a_failed_repair_is_retried_on_the_next_pass(tmp_path):
+    # Recording the scan after a failure must not make the drift disappear.
+    store = store_with(tmp_path, ip="192.168.1.171")
+    lan = [LanDevice(id="abc", ip="192.168.1.172", version="3.3")]
+    cloud = [CloudDevice(id="abc", name="bulb", local_key="k1")]
+    entry = {"abc": {"host": "192.168.1.171", "local_key": "k1"}}
+
+    assert detect_drift(cloud, lan, store, ENTRIES, configured=entry)
+    store.record_lan(lan)  # what _heal_once does after a failed repair
+    assert detect_drift(cloud, lan, store, ENTRIES, configured=entry)
+
+
+def test_an_entry_that_matches_is_not_drift_even_if_the_store_is_stale(tmp_path):
+    # Someone fixed the entry by hand; the store still has the old address.
+    store = store_with(tmp_path, ip="192.168.1.171")
+    assert detect_drift(
+        [CloudDevice(id="abc", name="bulb", local_key="k1")],
+        [LanDevice(id="abc", ip="192.168.1.172", version="3.3")],
+        store,
+        ENTRIES,
+        configured={"abc": {"host": "192.168.1.172", "local_key": "k1",
+                            "protocol_version": "3.3"}},
+    ) == []
+
+
+def test_an_entry_on_auto_protocol_has_no_version_to_go_stale(tmp_path):
+    store = store_with(tmp_path)
+    assert detect_drift(
+        [CloudDevice(id="abc", name="bulb", local_key="k1")],
+        [LanDevice(id="abc", ip="192.168.1.5", version="3.4")],
+        store,
+        ENTRIES,
+        configured={"abc": {"host": "192.168.1.5", "local_key": "k1",
+                            "protocol_version": "auto"}},
+    ) == []
+
+
+def test_a_converted_device_missing_from_the_store_is_still_checked(tmp_path):
+    store = ProvenanceStore(str(tmp_path / "empty.json"))
+    (drift,) = detect_drift(
+        [],
+        [LanDevice(id="abc", ip="192.168.1.172", version="3.3")],
+        store,
+        ENTRIES,
+        configured={"abc": {"host": "192.168.1.171"}},
+    )
+    assert drift.kinds == [DRIFT_ADDRESS]
+
+
+class FormReader(FakeFlow):
+    start_step = {
+        "flow_id": "f9",
+        "type": "form",
+        "step_id": "user",
+        "data_schema": [
+            {"name": "local_key", "type": "string", "default": "k1"},
+            {"name": "host", "type": "string", "default": "192.168.1.171"},
+            {"name": "protocol_version", "type": "select", "default": "3.3"},
+            {"name": "poll_only", "type": "boolean", "default": False},
+        ],
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.aborted = []
+
+    def abort_options_flow(self, flow_id):
+        self.aborted.append(flow_id)
+
+
+def test_read_configured_reads_the_form_and_submits_nothing():
+    from tuya_local_bridge.heal import read_configured
+
+    flow = FormReader()
+    assert read_configured(flow, "entry1") == {
+        "local_key": "k1",
+        "host": "192.168.1.171",
+        "protocol_version": "3.3",
+    }
+    assert ("start", "entry1") in flow.calls
+    assert not [c for c in flow.calls if c[0] == "continue"]
+    assert flow.aborted == ["f9"]
+
+
+def test_an_unreadable_entry_falls_back_to_the_store():
+    from tuya_local_bridge.heal import read_all_configured
+
+    class Broken(FormReader):
+        def start_options_flow(self, entry_id):
+            raise HealError("Home Assistant returned 500")
+
+    assert read_all_configured(Broken(), {"abc": "entry1"}) == {}

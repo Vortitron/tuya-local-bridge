@@ -109,40 +109,63 @@ def detect_drift(
     entry_ids: dict[str, str],
     *,
     converted_only: bool = True,
+    configured: dict[str, dict[str, str]] | None = None,
 ) -> list[Drift]:
-    """Compare what we can see now against what the store last recorded.
+    """Compare what we can see now against what tuya-local is configured with.
 
-    The store is the record of what tuya-local was configured with, so a
-    difference here is exactly a stale entry.  Devices that were never
-    converted are skipped: nothing is configured, so nothing can be stale.
+    ``configured`` maps a device id to the values its entry actually holds
+    (see :func:`read_configured`), and is the baseline whenever it is given.
+    The store is only the fallback, because it is not a record of the entry:
+    every page load and every heal pass folds the latest scan into it, so the
+    moment a moved device is *seen* its new address becomes the "known" one
+    and the entry, still pointing at the old address, is never flagged again.
+    That is how three bulbs sat unavailable for weeks with auto-heal running.
+
+    Devices that were never converted are skipped: nothing is configured, so
+    nothing can be stale.
     """
+    configured = configured or {}
     keys = {d.id: d.local_key for d in cloud_devices if d.local_key}
     names = {d.id: d.name for d in cloud_devices}
     lan = {d.id: d for d in lan_devices if d.id}
 
     drifts: list[Drift] = []
-    for device_id, record in store.devices.items():
+    for device_id in sorted(set(store.devices) | set(configured)):
+        record = store.get(device_id)
         entry_id = entry_ids.get(device_id, "")
         if converted_only and not entry_id:
             continue
 
+        actual = configured.get(device_id) or {}
+        known_ip = actual.get(CONF_HOST) or (record.last_lan_ip if record else "")
+        known_key = actual.get(CONF_LOCAL_KEY) or (record.local_key if record else "")
+        known_version = actual.get(CONF_PROTOCOL_VERSION) or (
+            record.protocol_version if record else ""
+        )
+
         seen = lan.get(device_id)
         drift = Drift(
             device_id=device_id,
-            name=names.get(device_id) or record.name,
+            name=names.get(device_id) or (record.name if record else ""),
             entry_id=entry_id,
-            known_ip=record.last_lan_ip,
-            known_key=record.local_key,
+            known_ip=known_ip,
+            known_key=known_key,
             current_ip=seen.ip if seen else "",
             current_version=seen.version if seen else "",
             current_key=keys.get(device_id, ""),
         )
 
-        if drift.current_ip and drift.current_ip != record.last_lan_ip:
+        if drift.current_ip and drift.current_ip != known_ip:
             drift.kinds.append(DRIFT_ADDRESS)
-        if drift.current_key and drift.current_key != record.local_key:
+        if drift.current_key and drift.current_key != known_key:
             drift.kinds.append(DRIFT_KEY)
-        if drift.current_version and drift.current_version != record.protocol_version:
+        # An entry left on "auto" negotiates the version itself; that is not
+        # a pinned value that can go stale. Nor is a version never recorded.
+        if (
+            drift.current_version
+            and known_version not in ("", "auto")
+            and drift.current_version != known_version
+        ):
             drift.kinds.append(DRIFT_VERSION)
 
         if drift.kinds:
@@ -236,6 +259,54 @@ def repair(client: OptionsFlowClient, drift: Drift) -> str:
     raise HealError(f"{drift.device_id}: unexpected step {step_type!r}")
 
 
+def read_configured(client: OptionsFlowClient, entry_id: str) -> dict[str, str]:
+    """What a tuya-local entry is configured with right now.
+
+    Home Assistant has no API that returns an entry's data, but tuya-local's
+    options form arrives pre-filled with it: the host, key and protocol the
+    entry is using. Open the form, read the defaults, and abort it unsubmitted
+    so nothing changes and no flow is left behind.
+    """
+    step = client.start_options_flow(entry_id)
+    flow_id = (step or {}).get("flow_id")
+    try:
+        values: dict[str, str] = {}
+        for entry in (step or {}).get("data_schema") or []:
+            if not isinstance(entry, dict):
+                continue
+            name, default = entry.get("name"), entry.get("default")
+            if name in OPTIONS_FIELDS and default not in (None, ""):
+                values[str(name)] = str(default)
+        return values
+    finally:
+        abort = getattr(client, "abort_options_flow", None)
+        if flow_id and callable(abort):
+            try:
+                abort(flow_id)
+            except Exception:
+                logger.debug("could not abort options flow %s", flow_id, exc_info=True)
+
+
+def read_all_configured(
+    client: OptionsFlowClient, entry_ids: dict[str, str]
+) -> dict[str, dict[str, str]]:
+    """:func:`read_configured` for every converted device; unreadable ones are left out.
+
+    A device left out falls back to the store in :func:`detect_drift`, which
+    is no worse than before.
+    """
+    configured: dict[str, dict[str, str]] = {}
+    for device_id, entry_id in entry_ids.items():
+        try:
+            values = read_configured(client, entry_id)
+        except Exception as exc:
+            logger.debug("could not read %s's configuration: %s", device_id, exc)
+            continue
+        if values:
+            configured[device_id] = values
+    return configured
+
+
 def entry_ids_for_devices(
     device_registry: Iterable[dict[str, Any]],
     *,
@@ -285,6 +356,13 @@ class DirectOptionsFlowClient:
 
     def reload_entry(self, entry_id: str) -> None:
         self._post(f"/api/config/config_entries/entry/{quote(entry_id)}/reload", {})
+
+    def abort_options_flow(self, flow_id: str) -> None:
+        requests.delete(
+            f"{self.base_url}/api/config/config_entries/options/flow/{quote(flow_id)}",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=self.timeout,
+        )
 
     def continue_options_flow(
         self, flow_id: str, user_input: dict[str, Any]

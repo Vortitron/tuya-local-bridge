@@ -939,6 +939,7 @@ def create_app(
             HealError,
             detect_drift,
             entry_ids_for_devices,
+            read_all_configured,
             repair,
         )
 
@@ -957,14 +958,19 @@ def create_app(
         store = ProvenanceStore(store_path)
 
         registry = ha_discovery.device_registry_direct(ha_url, ha_token)
+        entry_ids = entry_ids_for_devices(registry)
+        client = DirectOptionsFlowClient(ha_url, ha_token)
+        # Compare against what each entry actually holds, not the store: the
+        # store has already been told every new address by the page's own
+        # scans, so against it a moved device never looks moved.
+        configured = read_all_configured(client, entry_ids)
         drifts = detect_drift(
-            cloud_devices, lan_devices, store, entry_ids_for_devices(registry)
+            cloud_devices, lan_devices, store, entry_ids, configured=configured
         )
         if not drifts:
             logger.debug("auto-heal: nothing has drifted")
             return
 
-        client = DirectOptionsFlowClient(ha_url, ha_token)
         for drift in drifts:
             try:
                 repair(client, drift)

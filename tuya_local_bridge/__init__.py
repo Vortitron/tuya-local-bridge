@@ -3,7 +3,7 @@ from .match import reconcile
 from .models import CloudDevice, LanDevice, MatchedDevice, Reconciliation
 from .store import DeviceRecord, Migration, ProvenanceStore
 
-__version__ = "0.1.30"
+__version__ = "0.1.31"
 
 __all__ = [
     "CloudDevice",

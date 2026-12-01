@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.31
+
+- **Auto-heal now notices a device that has moved.** It judged drift against
+  the bridge's own store, but every page load and every heal pass writes the
+  latest scan into that store. So once a moved device had been seen at its new
+  address, the store agreed with the scan, nothing looked out of date, and the
+  tuya-local entry kept pointing at the old address for good. One failed
+  repair, or just opening the page, was enough. On one house three bulbs sat
+  unavailable for weeks while auto-heal reported nothing to do. Healing now
+  reads each entry's actual host, key and protocol from its own options form,
+  without submitting anything, and compares the network against that. A
+  repair that fails is retried on the next pass instead of being forgotten.
+
 ## 0.1.29
 
 - **A device can now replace one from any integration.** The swap found its

@@ -454,6 +454,7 @@ def cmd_heal(args) -> int:
         HealError,
         detect_drift,
         entry_ids_for_devices,
+        read_all_configured,
         repair,
     )
 
@@ -474,8 +475,16 @@ def cmd_heal(args) -> int:
             target.instance, target.token, target.api_url
         )
 
+    entry_ids = entry_ids_for_devices(registry)
+    # Against the entries themselves where we can read them (direct mode); the
+    # store alone already holds every address the last scan saw, moved or not.
+    configured = (
+        read_all_configured(DirectOptionsFlowClient(target.url, target.token), entry_ids)
+        if target.kind == "direct"
+        else None
+    )
     drifts = detect_drift(
-        cloud_devices, lan_devices, store, entry_ids_for_devices(registry)
+        cloud_devices, lan_devices, store, entry_ids, configured=configured
     )
     if not drifts:
         print("nothing has drifted — every converted entry matches what we can see")
