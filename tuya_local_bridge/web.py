@@ -191,21 +191,30 @@ def create_app(
     app.config["STATE_DIR"] = state_dir
 
     # Home Assistant ingress serves the add-on under a generated prefix such
-    # as /api/hassio_ingress/<token>/ and passes it in X-Ingress-Path. An app
-    # that ignores it emits absolute URLs like /login, which escape the prefix
-    # and land on Home Assistant's own root — a 404, with nothing to suggest
-    # the add-on is the thing at fault.
+    # as /api/hassio_ingress/<token>/ and passes it in a header. An app that
+    # ignores it emits absolute URLs like /login, which escape the prefix and
+    # land on Home Assistant's own root — a 404, with nothing to suggest the
+    # add-on is the thing at fault.
     #
     # Setting SCRIPT_NAME is the standard fix: url_for then generates prefixed
     # URLs everywhere, without every handler having to know it is behind a
     # proxy. The header is only present via ingress, so direct access is
     # unaffected.
+    #
+    # Which header: Supervisor 2026.12 added the standard X-Forwarded-Prefix
+    # (same value) and deprecated X-Ingress-Path, which goes in HA 2027.12.
+    # Read the new one first and fall back to the old one for older
+    # Supervisors. Exactly one is applied: both carry the same prefix, so
+    # applying both would prefix every URL twice.
     class _IngressPrefix:
         def __init__(self, wsgi_app):
             self.wsgi_app = wsgi_app
 
         def __call__(self, environ, start_response):
-            prefix = environ.get("HTTP_X_INGRESS_PATH", "")
+            prefix = (
+                environ.get("HTTP_X_FORWARDED_PREFIX")
+                or environ.get("HTTP_X_INGRESS_PATH", "")
+            )
             if prefix:
                 environ["SCRIPT_NAME"] = prefix.rstrip("/")
                 path = environ.get("PATH_INFO", "")

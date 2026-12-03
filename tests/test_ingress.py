@@ -51,3 +51,29 @@ def test_the_prefix_is_stripped_from_the_path(client):
     response = client.get(PREFIX + '/', headers={'X-Ingress-Path': PREFIX})
     assert response.status_code in (200, 302), \
         'the prefixed path did not route to the index'
+
+
+# Supervisor 2026.12 sends the standard X-Forwarded-Prefix alongside
+# X-Ingress-Path (same value) and deprecated X-Ingress-Path, which Home
+# Assistant 2027.12 removes. Only one may be applied, or every URL gets the
+# prefix twice.
+
+@pytest.mark.parametrize('headers', [
+    {'X-Forwarded-Prefix': PREFIX},
+    {'X-Forwarded-Prefix': PREFIX, 'X-Ingress-Path': PREFIX},
+], ids=['forwarded-prefix-only', 'both-headers'])
+def test_the_standard_prefix_header_is_honoured_once(client, headers):
+    response = client.get(PREFIX + '/', headers=headers)
+    assert response.status_code in (200, 302)
+    body = response.get_data(as_text=True)
+    assert PREFIX + PREFIX not in body, 'the prefix was applied twice'
+    targets = [
+        attr + fragment.split('"')[0]
+        for attr in ('href="/', 'action="/')
+        for fragment in body.split(attr)[1:]
+    ]
+    assert targets, 'the page has no links to check'
+    for target in targets:
+        assert PREFIX in target, f'{target!r} escapes the ingress prefix'
+    if response.status_code == 302:
+        assert response.headers['Location'].count(PREFIX) <= 1
