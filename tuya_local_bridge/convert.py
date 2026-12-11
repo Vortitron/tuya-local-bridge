@@ -167,7 +167,7 @@ def convert(
     # not have them is refused with "extra keys not allowed" for every one --
     # which is how a device that only needed its type picked came back looking
     # broken. Verified against a live flow sitting on select_type.
-    if step is not None and step.get("step_id") == STEP_SELECT_TYPE:
+    if step is not None and step.get("step_id") in (STEP_SELECT_TYPE, "select_type_auto_detected"):
         if device_type is None:
             return _interpret(device.cloud.id, step)
         return _finish(
@@ -403,7 +403,7 @@ def _interpret(device_id: str, step: dict[str, Any]) -> ConversionResult:
                 message="; ".join(f"{k}: {v}" for k, v in errors.items()),
                 step=step,
             )
-        if step.get("step_id") == STEP_SELECT_TYPE:
+        if step.get("step_id") in (STEP_SELECT_TYPE, "select_type_auto_detected"):
             return ConversionResult(
                 device_id=device_id,
                 status="needs_type",
