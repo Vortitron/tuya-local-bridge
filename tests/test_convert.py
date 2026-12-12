@@ -520,6 +520,35 @@ class TestAFlowAlreadyPartWayThrough:
         )
 
 
+class TestTheAutoDetectedTypeStep:
+    """tuya-local 2026.11 shows the type form under a second step id.
+
+    When protocol "auto" works out the version itself, the type form comes
+    back as ``select_type_auto_detected`` instead of ``select_type``: same
+    ``type`` field, different description. The bridge sends "auto" whenever a
+    scan did not carry a version, so this is the common path, and it stopped
+    conversions with "unhandled step 'select_type_auto_detected'" (PR #3).
+    """
+
+    AUTO = {**TestAFlowAlreadyPartWayThrough.SELECT_TYPE, "step_id": "select_type_auto_detected"}
+
+    def test_the_reply_to_the_device_form_asks_for_a_type(self):
+        client = FakeClient(self.AUTO)
+        result = convert(client, device(version=""), "flow1")
+
+        assert result.status == "needs_type"
+        assert "rgbcw_lightbulb||||" in result.type_options
+
+    def test_a_flow_resumed_there_is_not_sent_the_device_form_again(self):
+        client = TestAFlowAlreadyPartWayThrough.Client(
+            self.AUTO, {"type": "create_entry", "result": "e1", "title": "bulb"}
+        )
+        result = convert(client, device(), "flow1", device_type="smart_led_strip||||")
+
+        assert result.ok
+        assert client.posted == [{CONF_TYPE: "smart_led_strip||||"}]
+
+
 NAME_STEP = {
     "type": "form",
     "step_id": "name",

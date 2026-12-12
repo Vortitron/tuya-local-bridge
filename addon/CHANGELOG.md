@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.32
+
+- **Devices tuya-local never discovered can be converted.** Conversion only
+  ever continued Home Assistant's discovery flow. A device the bridge could
+  see but Home Assistant held no flow for got a disabled checkbox and advice
+  to power-cycle it, and a device on another subnet or VLAN was just listed
+  as "not discovered". The bridge now opens tuya-local's own setup, the way
+  "Add integration" would, and fills it in with the address and key it
+  already has. For a device nothing heard at all, tick it, type its address
+  from your router's device list, and it converts like any other. A setup
+  the bridge opened and could not finish is closed again, not left behind.
+- **Conversion no longer stops at `select_type_auto_detected`.** tuya-local
+  2026.11 shows the device-type form under that name whenever protocol
+  "auto" worked out the version itself. Thanks to @benoit-mahiat (#3).
+- **Ready for Home Assistant 2027.12's ingress change.** The page reads the
+  standard `X-Forwarded-Prefix` header, falling back to `X-Ingress-Path`,
+  which 2027.12 removes.
+
 ## 0.1.31
 
 - **Auto-heal now notices a device that has moved.** It judged drift against

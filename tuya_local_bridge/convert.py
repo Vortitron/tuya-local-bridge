@@ -40,6 +40,10 @@ CONF_DEVICE_CID = "device_cid"
 CONF_TYPE = "type"
 
 STEP_SELECT_TYPE = "select_type"
+# tuya-local shows the same type form under this id when protocol "auto" found
+# the version itself (2026.11): same field, only the description differs.
+STEP_SELECT_TYPE_AUTO = "select_type_auto_detected"
+TYPE_STEPS = (STEP_SELECT_TYPE, STEP_SELECT_TYPE_AUTO)
 # tuya-local renamed its closing step from "name" to "choose_entities" in
 # 2026.9.0. Both are listed, but the step is recognised by its shape first
 # (see _answer_name_step) so the next rename does not break conversion again.
@@ -167,7 +171,7 @@ def convert(
     # not have them is refused with "extra keys not allowed" for every one --
     # which is how a device that only needed its type picked came back looking
     # broken. Verified against a live flow sitting on select_type.
-    if step is not None and step.get("step_id") in (STEP_SELECT_TYPE, "select_type_auto_detected"):
+    if step is not None and step.get("step_id") in TYPE_STEPS:
         if device_type is None:
             return _interpret(device.cloud.id, step)
         return _finish(
@@ -403,7 +407,7 @@ def _interpret(device_id: str, step: dict[str, Any]) -> ConversionResult:
                 message="; ".join(f"{k}: {v}" for k, v in errors.items()),
                 step=step,
             )
-        if step.get("step_id") in (STEP_SELECT_TYPE, "select_type_auto_detected"):
+        if step.get("step_id") in TYPE_STEPS:
             return ConversionResult(
                 device_id=device_id,
                 status="needs_type",
@@ -527,3 +531,58 @@ class DirectFlowClient:
             timeout=self.timeout,
         )
         return _flow_response(response, "Home Assistant")
+
+    def start_flow(self, handler: str) -> dict[str, Any]:
+        response = requests.post(
+            f"{self.base_url}/api/config/config_entries/flow",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+            data=json.dumps({"handler": handler, "show_advanced_options": False}),
+            timeout=self.timeout,
+        )
+        return _flow_response(response, "Home Assistant")
+
+    def abort_flow(self, flow_id: str) -> None:
+        requests.delete(
+            f"{self.base_url}/api/config/config_entries/flow/{quote(flow_id)}",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=self.timeout,
+        )
+
+
+def start_manual_flow(client: Any, handler: str = "tuya_local") -> str:
+    """Open a fresh tuya-local setup, as "Add integration" would, and return its id.
+
+    A discovery flow is only one way into tuya-local's device form; the user
+    flow reaches the same form through its "manual" setup mode, which
+    :func:`convert` already knows how to answer. So a device tuya-local never
+    heard broadcast -- on another subnet or VLAN, quiet since boot, or its flow
+    consumed by an earlier attempt -- converts exactly like a discovered one,
+    given an address and a key.
+    """
+    starter = getattr(client, "start_flow", None)
+    if not callable(starter):
+        raise FlowError(
+            "this connection cannot start a new tuya-local setup; it needs a "
+            "direct Home Assistant connection (the add-on has one)"
+        )
+    step = starter(handler) or {}
+    if step.get("type") == "abort":
+        raise FlowError(f"tuya-local would not start a setup: {step.get('reason') or 'aborted'}")
+    flow_id = step.get("flow_id")
+    if not flow_id:
+        raise FlowError(f"tuya-local did not start a setup ({step!r})")
+    return str(flow_id)
+
+
+def abandon_flow(client: Any, flow_id: str) -> None:
+    """Close a flow this bridge opened and could not finish, so none pile up."""
+    abort = getattr(client, "abort_flow", None)
+    if not callable(abort):
+        return
+    try:
+        abort(flow_id)
+    except Exception:
+        logger.debug("could not abort flow %s", flow_id, exc_info=True)

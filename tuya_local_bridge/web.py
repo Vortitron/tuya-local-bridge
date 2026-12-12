@@ -24,11 +24,14 @@ from .convert import (
     TUYA_LOCAL_PORT,
     DirectFlowClient,
     VomeHomeFlowClient,
+    abandon_flow,
     convert,
     reachable,
+    start_manual_flow,
 )
 from .heal import DirectOptionsFlowClient
 from .match import drop_shared_addresses, merge_lan, reconcile
+from .models import LanDevice, MatchedDevice
 from .store import SMART_LIFE, ProvenanceStore
 from .swap import (
     DirectEntityRegistry,
@@ -691,6 +694,7 @@ def create_app(
 
         lan_devices, _flows, converted = discovery()
         result = reconcile(cloud_inventory(), lan_devices, already_converted=converted)
+        with_typed_addresses(result, request.form)
         picked = [m for m in result.matched if m.id in chosen]
         if not picked:
             logger.info(
@@ -711,6 +715,7 @@ def create_app(
 
         lan_devices, flows, converted = discovery()
         result = reconcile(cloud_inventory(), lan_devices, already_converted=converted)
+        with_typed_addresses(result, request.form)
 
         # Addresses go stale.  Home Assistant's discovery remembers every
         # device it has ever heard and never expires the address, and a plain
@@ -728,6 +733,7 @@ def create_app(
             result = reconcile(
                 cloud_inventory(), lan_devices, already_converted=converted
             )
+            with_typed_addresses(result, request.form)
 
         client = flow_client()
 
@@ -735,11 +741,6 @@ def create_app(
         for matched in result.matched:
             if matched.id not in chosen:
                 continue
-            flow_id = flows.get(matched.id)
-            if not flow_id:
-                failed.append((matched, "no discovery flow — is tuya-local still running?"))
-                continue
-
             # Check the device actually answers before handing the address to
             # tuya-local.  Addresses come from a LAN scan and devices move, so
             # by the time someone ticks the box the address can be dead.
@@ -754,10 +755,26 @@ def create_app(
                 ))
                 continue
 
+            # No discovery flow -- never heard broadcast, or its flow already
+            # used up -- is no reason to stop: open tuya-local's own setup, as
+            # "Add integration" would, and answer it the same way.
+            flow_id = flows.get(matched.id)
+            opened_here = False
+            if not flow_id:
+                try:
+                    flow_id = start_manual_flow(client)
+                    opened_here = True
+                except Exception as exc:
+                    logger.warning("could not start a tuya-local setup for %s: %s", matched.id, exc)
+                    failed.append((matched, str(exc)))
+                    continue
+
             try:
                 outcome = convert(client, matched, flow_id)
             except Exception as exc:
                 logger.exception("conversion failed for %s", matched.id)
+                if opened_here:
+                    abandon_flow(client, flow_id)
                 failed.append((matched, str(exc)))
                 continue
             if outcome.status == "needs_type":
@@ -765,6 +782,8 @@ def create_app(
             elif outcome.ok:
                 done.append((matched, outcome))
             else:
+                if opened_here:
+                    abandon_flow(client, flow_id)
                 failed.append((matched, outcome.message or "; ".join(outcome.errors.values())))
 
         return page(_render_convert(pending, done, failed), "Choose a device type")
@@ -774,6 +793,7 @@ def create_app(
         """Phase two: submit the chosen types."""
         lan_devices, flows, converted = discovery()
         result = reconcile(cloud_inventory(), lan_devices, already_converted=converted)
+        with_typed_addresses(result, request.form)
         client = flow_client()
         by_id = {m.id: m for m in result.matched}
 
@@ -1653,6 +1673,48 @@ def _esc(value: Any) -> str:
     )
 
 
+def _typed_address(value: str) -> str:
+    """A private IPv4 address someone typed for a device, or "" if it is not one."""
+    import ipaddress
+
+    try:
+        address = ipaddress.IPv4Address((value or "").strip())
+    except ValueError:
+        return ""
+    return str(address) if address.is_private else ""
+
+
+def with_typed_addresses(result, form) -> None:
+    """Move cloud-only devices the user gave an address for into ``matched``.
+
+    "Not discovered" means only that nothing heard the device broadcast: it may
+    be on another subnet or VLAN, or just quiet. If the owner knows where it
+    is, that plus the key we already hold is all tuya-local needs. The address
+    travels with every form after this one as ``addr__<id>``.
+    """
+    keep = []
+    for cloud in result.cloud_only:
+        address = _typed_address(form.get(f"addr__{cloud.id}", ""))
+        if address and cloud.convertible:
+            result.matched.append(
+                MatchedDevice(
+                    cloud=cloud,
+                    lan=LanDevice(id=cloud.id, ip=address, raw={"typed": True}),
+                )
+            )
+        else:
+            keep.append(cloud)
+    result.cloud_only = keep
+    result.matched.sort(key=lambda m: m.cloud.name.lower())
+
+
+def _addr_field(m) -> str:
+    """Carry a typed address on to the next form."""
+    if not (m.lan.raw or {}).get("typed"):
+        return ""
+    return f'<input type="hidden" name="addr__{_esc(m.id)}" value="{_esc(m.lan.ip)}">'
+
+
 def _render_status(
     result,
     flows: dict[str, str],
@@ -1756,19 +1818,18 @@ def _render_status(
     if result.matched:
         no_flow = [m for m in result.matched if not flows.get(m.id)]
         rows = "".join(
-            f'<tr><td><input type="checkbox" name="device" value="{_esc(m.id)}" '
+            f'<tr><td><input type="checkbox" name="device" value="{_esc(m.id)}"'
             + (
-                'disabled title="No pending discovery flow for this device in '
-                "Home Assistant, so there is nothing to convert yet -- "
-                "tuya-local has to see it broadcast again first. Restarting "
-                "the device (or the tuya-local integration) usually brings "
-                'the flow back within a minute or two."'
+                ' title="Home Assistant has no discovery flow for this one, so '
+                'the bridge will start tuya-local\'s setup itself."'
                 if not flows.get(m.id)
                 else ""
             )
             + "></td>"
             f"<td>{_esc(m.cloud.name)}</td>"
-            f"<td><code>{_esc(m.lan.ip)}</code></td>"
+            f"<td><code>{_esc(m.lan.ip)}</code>"
+            + (' <span class="muted">(set up by hand)</span>' if not flows.get(m.id) else "")
+            + "</td>"
             f"<td><code>{_esc(m.id)}</code></td>"
             f'<td class="muted">{_esc(m.cloud.category)}</td></tr>'
             for m in result.matched
@@ -1777,14 +1838,11 @@ def _render_status(
             names = ", ".join(_esc(m.cloud.name) for m in no_flow[:6])
             more = f" and {len(no_flow) - 6} more" if len(no_flow) > 6 else ""
             parts.append(
-                '<div class="note"><b>Some devices cannot be converted yet.</b> '
-                f"{names}{more} matched your account but Home Assistant has no "
-                "pending tuya-local discovery flow for them, which is what "
-                "conversion continues -- so their checkbox is disabled rather "
-                "than a click that would silently do nothing. Power-cycling "
-                "the device, or restarting the tuya-local integration, makes "
-                "it broadcast again and the flow should reappear within a "
-                "minute or two.</div>"
+                '<div class="note"><b>Not discovered by tuya-local:</b> '
+                f"{names}{more}. Home Assistant has no discovery flow for "
+                "them, so the bridge starts tuya-local&rsquo;s own setup "
+                "instead, the way &ldquo;Add integration&rdquo; would, and "
+                "fills it in with the address and key it already has.</div>"
             )
         parts.append(
             '<h2>Ready to convert</h2><form method="post" action="' + _u("convert_confirm") + '">'
@@ -1829,16 +1887,51 @@ def _render_status(
         )
 
     if result.cloud_only:
+        # Not heard on this network is not the same as not convertible: a
+        # device on another subnet or VLAN never reaches the scan, but if the
+        # owner knows its address, the key we hold is all tuya-local needs.
+        typable = [c for c in result.cloud_only if c.convertible]
+        rows = "".join(
+            f"<tr><td>"
+            + (
+                f'<input type="checkbox" name="device" value="{_esc(c.id)}">'
+                if c.convertible
+                else ""
+            )
+            + f"</td><td>{_esc(c.name)}</td><td>"
+            + (
+                f'<input name="addr__{_esc(c.id)}" inputmode="decimal" '
+                'placeholder="192.168.1.x" size="14" '
+                'pattern="\\d{1,3}(\\.\\d{1,3}){3}" '
+                f'aria-label="Address of {_esc(c.name)}">'
+                if c.convertible
+                else '<span class="muted">no local key</span>'
+            )
+            + f"</td><td><code>{_esc(c.id)}</code></td>"
+            f'<td class="muted">{"online" if c.online else "offline"}</td></tr>'
+            for c in result.cloud_only
+        )
         parts.append(
             "<h2>In your account, not discovered</h2>"
-            '<p class="muted">Offline, on another subnet, or not local-capable.</p>'
-            '<div class="card wrap"><table>'
-            + "".join(
-                f"<tr><td>{_esc(c.name)}</td><td><code>{_esc(c.id)}</code></td>"
-                f'<td class="muted">{"online" if c.online else "offline"}</td></tr>'
-                for c in result.cloud_only
+            '<p class="muted">Offline, on another subnet, or not local-capable. '
+            + (
+                "If you know where one is (your router&rsquo;s device list "
+                "will say), tick it, type its address, and it converts like "
+                "any other."
+                if typable
+                else ""
             )
+            + "</p>"
+            + (
+                '<form method="post" action="' + _u("convert_confirm") + '">'
+                if typable
+                else ""
+            )
+            + '<div class="card wrap"><table>'
+            "<tr><th></th><th>name</th><th>address</th><th>device id</th><th></th></tr>"
+            + rows
             + "</table></div>"
+            + ("<button>Convert at these addresses&hellip;</button></form>" if typable else "")
         )
 
     if result.lan_only:
@@ -1877,7 +1970,8 @@ def _render_confirm(picked) -> str:
     count = len(picked)
     plural = "device" if count == 1 else "devices"
     hidden = "".join(
-        f'<input type="hidden" name="device" value="{_esc(m.id)}">' for m in picked
+        f'<input type="hidden" name="device" value="{_esc(m.id)}">' + _addr_field(m)
+        for m in picked
     )
 
     return (
@@ -1933,7 +2027,8 @@ def _render_convert(pending, done, failed) -> str:
         rows = "".join(
             f"<tr><td>{_esc(m.cloud.name)}</td><td>"
             f'<input type="hidden" name="flow__{_esc(m.id)}" value="{_esc(flow_id)}">'
-            f'<select name="type__{_esc(m.id)}">'
+            + _addr_field(m)
+            + f'<select name="type__{_esc(m.id)}">'
             + "".join(f"<option>{_esc(opt)}</option>" for opt in outcome.type_options)
             + "</select></td></tr>"
             for m, flow_id, outcome in pending

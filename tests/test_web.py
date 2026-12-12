@@ -23,24 +23,44 @@ def test_matched_devices_are_selectable():
     assert "disabled" not in html
 
 
-def test_a_device_without_a_flow_cannot_be_selected():
-    # No discovery flow means nothing to continue, so the box must be dead
-    # rather than silently failing on submit.
+def test_a_device_without_a_flow_can_still_be_selected():
+    # No discovery flow used to mean a dead checkbox and "power-cycle it and
+    # hope". The bridge now starts tuya-local's own setup instead, so the
+    # device is as convertible as any other.
     result = reconcile([cloud()], [lan()])
     html = _render_status(result, {}, [])
 
     assert 'name="device" value="abc"' in html
-    assert "disabled" in html
+    assert "disabled" not in html
+    assert "set up by hand" in html
 
 
-def test_a_disabled_checkbox_explains_why():
-    # A disabled checkbox with no explanation reads as broken, not as
-    # "not ready yet" -- see the GitHub issue reporting exactly that.
+def test_a_device_without_a_flow_is_explained_not_blocked():
     result = reconcile([cloud()], [lan()])
     html = _render_status(result, {}, [])
 
-    assert "cannot be converted yet" in html
-    assert "no pending tuya-local discovery flow" in html.lower()
+    assert "Not discovered by tuya-local" in html
+    assert "cannot be converted" not in html
+
+
+def test_an_undiscovered_device_with_a_key_offers_an_address_box():
+    result = reconcile([cloud(id_="far", name="garage plug")], [])
+    html = _render_status(result, {}, [])
+
+    assert 'name="addr__far"' in html
+    assert 'name="device" value="far"' in html
+    assert "Convert at these addresses" in html
+
+
+def test_an_undiscovered_device_without_a_key_offers_nothing():
+    result = reconcile(
+        [cloud(id_="sub", name="zigbee bulb", key="")], [], include_unconvertible=True
+    )
+    html = _render_status(result, {}, [])
+
+    assert 'name="addr__sub"' not in html
+    assert "no local key" in html
+    assert "Convert at these addresses" not in html
 
 
 def test_key_rotation_is_called_out_prominently():
