@@ -521,6 +521,12 @@ def cmd_heal(args) -> int:
 def cmd_serve(args) -> int:
     from .web import create_app  # imported lazily: Flask is an optional extra
 
+    # The server runs unattended, and what it does on its own -- a heal pass,
+    # a repaired entry -- is exactly what the add-on log is for. At the CLI's
+    # default WARNING a successful repair left no trace at all.
+    if not args.verbose:
+        logging.getLogger("tuya_local_bridge").setLevel(logging.INFO)
+
     app = create_app(
         args.dir,
         instance_id=args.instance or os.environ.get("VOMEHOME_INSTANCE_ID"),

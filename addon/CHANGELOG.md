@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **A power cut heals itself.** Switching a house's power feed dropped a
+  dozen devices, which came back on new addresses. The heal pass an hour
+  later repaired nothing: it compared tuya-local's entries against the scan
+  cached when the page was last opened, that morning, where every device was
+  still exactly where its entry said. Heal now waits for a scan of its own,
+  and skips the pass rather than use an old one.
+- **Healing starts when devices go dark, not hours later.** The bridge asks
+  Home Assistant once a minute (one template render) whether any converted
+  device has gone wholly unavailable, and looks for it on the network a
+  minute later. A device that stays dark is looked for less and less often,
+  up to the heal interval; a device newly gone dark gets the short wait again.
+- **Heal passes show in the add-on log**, including what each repair changed.
+  At the old log level a successful repair left no trace.
 - **Moving entity ids pairs far more by itself.** It matched on the entity's
   name, then on the domain when only one was left each side. Tuya's cloud and
   tuya-local often name the same thing differently ("Power-on behavior" /

@@ -49,6 +49,16 @@ from .swap import (
 
 logger = logging.getLogger(__name__)
 
+
+class ScanUnavailable(RuntimeError):
+    """No scan result recent enough to act on."""
+
+
+# How often to ask Home Assistant whether any converted device has gone dark,
+# and how long to give a device that just dropped before the first look.
+OUTAGE_POLL_SECONDS = 60
+OUTAGE_FIRST_DELAY = 60
+
 # How long a key can go unconfirmed before the page offers to refresh it.
 # Long enough not to nag, short enough to notice before a re-pairing is
 # forgotten about.
@@ -472,6 +482,9 @@ def create_app(
         "devices": [],
         "running": False,
         "started": 0.0,
+        # When the scan behind "devices" began. "at" alone cannot tell a
+        # waiter whether the result predates its request.
+        "scanned_from": 0.0,
         "error": None,
     }
 
@@ -496,13 +509,14 @@ def create_app(
         with scan_lock:
             if scan_cache["running"]:
                 return False
-            scan_cache.update(running=True, started=time.time(), error=None)
+            started = time.time()
+            scan_cache.update(running=True, started=started, error=None)
 
         def run() -> None:
             try:
                 devices = discovery_mod.scan(scan_seconds, force_subnet_scan=deep)
                 with scan_lock:
-                    scan_cache.update(devices=devices, at=time.time())
+                    scan_cache.update(devices=devices, at=time.time(), scanned_from=started)
             except discovery_mod.DiscoveryUnavailable:
                 logger.warning("tinytuya not installed; skipping LAN scan")
                 with scan_lock:
@@ -523,12 +537,46 @@ def create_app(
         threading.Thread(target=run, name="tuya-lan-scan", daemon=True).start()
         return True
 
-    def discovery(force_scan: bool = False, deep: bool = False):
+    def lan_scan_fresh(timeout: float | None = None) -> list:
+        """The result of a scan that started after this call, waiting for it.
+
+        :func:`lan_scan` hands back whatever the last scan found and refreshes
+        in the background, which suits a page. It does not suit healing: a
+        pass that compares tuya-local's entries against a scan from before the
+        devices moved finds everything exactly where the entries say, and
+        concludes nothing has drifted. That is how a power cut left a dozen
+        devices dark: the pass an hour later read a scan from that morning.
+
+        Raises :class:`ScanUnavailable` rather than fall back to an old result.
+        """
+        if scan_seconds <= 0:
+            raise ScanUnavailable("LAN scanning is switched off")
+        requested = time.time()
+        deadline = requested + (timeout if timeout is not None else scan_seconds * 3 + 60)
+        while True:
+            with scan_lock:
+                running = scan_cache["running"]
+                scanned_from = scan_cache["scanned_from"]
+                error = scan_cache["error"]
+                devices = scan_cache["devices"]
+                started = scan_cache["started"]
+            if not running and scanned_from >= requested:
+                return devices
+            if not running and started >= requested and error:
+                raise ScanUnavailable(error)
+            if not running:
+                _start_scan()
+            if time.time() > deadline:
+                raise ScanUnavailable("the scan did not finish in time")
+            time.sleep(0.2)
+
+    def discovery(force_scan: bool = False, deep: bool = False, fresh: bool = False):
         """(devices, flow_id_by_device_id, converted_ids).
 
         Home Assistant's discovery goes first so its flow ids survive the merge;
         the scan then refines each record with the protocol version, which HA's
-        flow does not carry.
+        flow does not carry. ``fresh`` waits for a scan started now instead of
+        accepting a cached one (see :func:`lan_scan_fresh`).
         """
         if use_broker():
             from_ha = ha_discovery.from_vomehome(instance_id, vomehome_token, api_url)
@@ -548,9 +596,8 @@ def create_app(
         # Home Assistant's discovery can hold the address of whatever forwarded
         # the broadcast rather than the device's own, so strip any address
         # several devices claim before the scan gets a chance to correct it.
-        devices = merge_lan(
-            drop_shared_addresses(from_ha), lan_scan(force=force_scan, deep=deep)
-        )
+        scanned = lan_scan_fresh() if fresh else lan_scan(force=force_scan, deep=deep)
+        devices = merge_lan(drop_shared_addresses(from_ha), scanned)
         flows = {d.id: str(d.raw.get("flow_id") or "") for d in devices}
         return devices, flows, converted
 
@@ -954,7 +1001,9 @@ def create_app(
 
     # ── Auto-heal ──────────────────────────────────────────────────────────
 
-    def _heal_once() -> None:
+    heal_lock = threading.Lock()
+
+    def _heal_once(reason: str = "scheduled") -> int:
         """Re-sync any converted entry whose address, key or protocol moved.
 
         This has to run here rather than anywhere else: converting a device
@@ -962,7 +1011,19 @@ def create_app(
         invisible to everything except a UDP scan on its own network. Run from
         outside, drift detection reports "nothing has drifted" for exactly the
         devices it exists to fix.
+
+        Returns how many entries were repaired. One pass at a time: the
+        schedule and the outage watcher can both ask at once.
         """
+        if not heal_lock.acquire(blocking=False):
+            logger.debug("auto-heal: a pass is already running")
+            return 0
+        try:
+            return _heal_pass(reason)
+        finally:
+            heal_lock.release()
+
+    def _heal_pass(reason: str) -> int:
         from .heal import (
             DirectOptionsFlowClient,
             HealError,
@@ -974,16 +1035,21 @@ def create_app(
 
         if not (ha_url and ha_token):
             logger.warning("auto-heal needs a direct Home Assistant connection")
-            return
+            return 0
         if not os.path.exists(session_path):
             logger.debug("auto-heal: not logged in yet")
-            return
+            return 0
 
         # Vendor-account devices included: their key cannot be re-fetched
         # without the password, but their address and protocol drift like
         # anything else, and those are the parts healing can put right.
         cloud_devices = cloud_inventory()
-        lan_devices, _flows, _converted = discovery()
+        try:
+            lan_devices, _flows, _converted = discovery(fresh=True)
+        except ScanUnavailable as exc:
+            # An old scan is worse than none: it says nothing has moved.
+            logger.warning("auto-heal (%s) skipped: %s", reason, exc)
+            return 0
         store = ProvenanceStore(store_path)
 
         registry = ha_discovery.device_registry_direct(ha_url, ha_token)
@@ -997,41 +1063,89 @@ def create_app(
             cloud_devices, lan_devices, store, entry_ids, configured=configured
         )
         if not drifts:
-            logger.debug("auto-heal: nothing has drifted")
-            return
+            logger.info("auto-heal (%s): nothing has drifted", reason)
+            return 0
 
+        repaired = 0
         for drift in drifts:
             try:
                 repair(client, drift)
+                repaired += 1
                 logger.info(
-                    "auto-heal repaired %s (%s)",
+                    "auto-heal (%s) repaired %s (%s)",
+                    reason,
                     drift.name or drift.device_id,
                     drift.describe(),
                 )
             except HealError as exc:
-                # A device that is simply switched off cannot be repaired, and
-                # saying so every interval would bury anything that matters.
                 logger.warning("auto-heal could not repair %s: %s", drift.device_id, exc)
 
         store.record_cloud(cloud_devices)
         store.record_lan(lan_devices)
         store.save()
+        return repaired
 
     def _heal_loop() -> None:
         interval = max(heal_interval_hours, 0.25) * 3600
-        # Let the first scan finish before the first pass, or it runs against
-        # an empty picture and concludes, wrongly, that nothing has moved.
-        time.sleep(min(interval, 180))
+        # The first pass waits for a scan of its own, so it can start early.
+        time.sleep(min(interval, 60))
         while True:
             try:
-                _heal_once()
+                _heal_once("scheduled")
             except Exception:
                 logger.exception("auto-heal pass failed")
             time.sleep(interval)
 
+    def _dark_devices() -> set[str]:
+        """Tuya ids of converted devices Home Assistant can no longer reach."""
+        from .heal import dark_device_ids, tuya_ids_for
+
+        dark = dark_device_ids(ha_url or "", ha_token or "")
+        if not dark:
+            return set()
+        return tuya_ids_for(ha_discovery.device_registry_direct(ha_url, ha_token), dark)
+
+    def _watch_once(trigger, now: float | None = None) -> bool:
+        """Heal if devices have gone dark and it is time; True if a pass ran."""
+        clock = time.time if now is None else (lambda: now)
+        dark = _dark_devices()
+        if not trigger.observe(dark, clock()):
+            return False
+        logger.info(
+            "%d tuya-local device(s) unavailable; looking for them on the network",
+            len(dark),
+        )
+        _heal_once("devices unavailable")
+        trigger.healed(clock())
+        return True
+
+    def _watch_loop() -> None:
+        from .heal import OutageTrigger
+
+        trigger = OutageTrigger(
+            first_delay=OUTAGE_FIRST_DELAY,
+            max_delay=max(heal_interval_hours * 3600, OUTAGE_FIRST_DELAY),
+        )
+        while True:
+            time.sleep(OUTAGE_POLL_SECONDS)
+            try:
+                _watch_once(trigger)
+            except Exception:
+                logger.debug("outage watch failed", exc_info=True)
+
+    app.extensions["tuya_local_bridge"] = {
+        "heal_once": _heal_once,
+        "watch_once": _watch_once,
+        "lan_scan_fresh": lan_scan_fresh,
+    }
+
     if heal_interval_hours > 0:
         threading.Thread(target=_heal_loop, name="tuya-auto-heal", daemon=True).start()
-        logger.info("auto-heal every %.2g h", heal_interval_hours)
+        if ha_url and ha_token and scan_seconds > 0:
+            threading.Thread(
+                target=_watch_loop, name="tuya-outage-watch", daemon=True
+            ).start()
+        logger.info("auto-heal every %.2g h, and whenever devices go dark", heal_interval_hours)
 
     @app.get("/vendor")
     def vendor_form():

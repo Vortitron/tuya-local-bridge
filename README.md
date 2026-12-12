@@ -173,6 +173,12 @@ tuya-local-bridge heal             # re-sync it
 Every observation is timestamped rather than overwritten, so the difference
 between what was recorded and what is there now *is* the breakage.
 
+The add-on does this by itself, on a schedule (`heal_interval_hours`) and,
+more usefully, whenever a converted device goes wholly unavailable in Home
+Assistant: after a power cut, the devices that come back on new addresses are
+repointed a minute or two later. Each pass scans afresh rather than trusting
+an earlier result, and what it repaired shows in the add-on log.
+
 ## Keeping your automations working
 
 Converting a device creates **new** entities, so every automation, script and

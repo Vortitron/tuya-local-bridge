@@ -326,6 +326,106 @@ def entry_ids_for_devices(
     return mapping
 
 
+# ── noticing an outage ─────────────────────────────────────────────────────
+
+# Home Assistant device ids whose tuya-local entities are *all* unavailable.
+# All, not any: a plug whose optional "online" sensor is unavailable while its
+# switch works is not dark, and healing it would only churn its entry.
+DARK_DEVICES_TEMPLATE = """
+{%- set ns = namespace(up=[], down=[]) -%}
+{%- for e in integration_entities('tuya_local') -%}
+{%- set d = device_id(e) -%}
+{%- if d -%}{%- if is_state(e, 'unavailable') -%}{%- set ns.down = ns.down + [d] -%}
+{%- else -%}{%- set ns.up = ns.up + [d] -%}{%- endif -%}{%- endif -%}
+{%- endfor -%}
+{{ ns.down | unique | reject('in', ns.up) | list | tojson }}
+"""
+
+
+def dark_device_ids(base_url: str, token: str, timeout: int = 20) -> set[str]:
+    """Home Assistant device ids of every tuya-local device gone wholly unavailable.
+
+    One template render rather than the whole state machine: on a house with
+    thousands of entities this runs every minute.
+    """
+    response = requests.post(
+        f"{base_url.rstrip('/')}/api/template",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"template": DARK_DEVICES_TEMPLATE},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    try:
+        ids = json.loads(response.text or "[]")
+    except ValueError:
+        return set()
+    return {str(i) for i in ids if i} if isinstance(ids, list) else set()
+
+
+def tuya_ids_for(
+    device_registry: Iterable[dict[str, Any]],
+    ha_device_ids: Iterable[str],
+    *,
+    domain: str = "tuya_local",
+) -> set[str]:
+    """Tuya device ids of the given Home Assistant devices."""
+    wanted = set(ha_device_ids)
+    found: set[str] = set()
+    for entry in device_registry or []:
+        if not isinstance(entry, dict) or entry.get("id") not in wanted:
+            continue
+        for identifier in entry.get("identifiers") or []:
+            if len(identifier) == 2 and identifier[0] == domain and identifier[1]:
+                found.add(str(identifier[1]))
+    return found
+
+
+class OutageTrigger:
+    """Decide when devices going dark should start a heal pass.
+
+    The scheduled pass runs every few hours, which is fine for a key that
+    rotated but useless for the common case: the power drops, the devices come
+    back on whatever address DHCP hands them, and the house sits dark until
+    the next pass. So watch for devices going unavailable and heal then.
+
+    A device going dark is a reason to look, not proof it moved: it may simply
+    be switched off, or still booting when the first pass scans. So the first
+    pass waits ``first_delay`` for things to come back, and each pass that
+    leaves the same devices dark doubles the wait, up to ``max_delay``. A
+    device newly gone dark starts the clock again; nothing dark resets it.
+    """
+
+    def __init__(self, first_delay: float = 60, max_delay: float = 3600):
+        self.first_delay = first_delay
+        self.max_delay = max_delay
+        self._dark: frozenset[str] = frozenset()
+        self._delay = first_delay
+        self._due: float | None = None
+
+    @property
+    def due(self) -> float | None:
+        return self._due
+
+    def observe(self, dark: Iterable[str], now: float) -> bool:
+        """Note which devices are dark now; True when a heal pass should run."""
+        dark = frozenset(dark)
+        if not dark:
+            self._dark, self._delay, self._due = frozenset(), self.first_delay, None
+            return False
+        if dark - self._dark:
+            # Something new went dark: give it the short wait, not whatever
+            # the backoff had grown to for devices that are simply off.
+            self._delay = self.first_delay
+            self._due = now + self._delay
+        self._dark = dark
+        return self._due is not None and now >= self._due
+
+    def healed(self, now: float) -> None:
+        """A pass ran; if the same devices stay dark, wait longer next time."""
+        self._delay = min(self._delay * 2, self.max_delay)
+        self._due = now + self._delay
+
+
 # ── transport ──────────────────────────────────────────────────────────────
 
 
