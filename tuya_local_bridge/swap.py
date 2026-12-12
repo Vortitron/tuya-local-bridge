@@ -107,6 +107,135 @@ def _key(entity: dict[str, Any]) -> tuple[str, str]:
     return domain, str(name).strip().lower()
 
 
+# What a Tuya cloud datapoint is called on the tuya-local side, where the two
+# differ. Read off real pairs: the cloud integration's unique_id is
+# "tuya.<device id><datapoint>", tuya-local's is "<device id>-<domain>_<key>".
+# Datapoints not listed here are compared as they are ("light_mode",
+# "child_lock", "switch_2" all keep their name on both sides).
+PRIMARY = "<primary>"
+CLOUD_DATAPOINTS = {
+    # The device's own switch or light, which tuya-local leaves unnamed.
+    "switch": PRIMARY,
+    "switch_1": PRIMARY,
+    "switch_led": PRIMARY,
+    "led_switch": PRIMARY,
+    "relay_status": "initial_state",  # "Power-on behavior" / "Initial state"
+    "cur_current": "current",
+    "cur_power": "power",
+    "cur_voltage": "voltage",
+    "add_ele": "energy",  # "Total energy" / "Energy"
+    "countdown": "timer",
+    "countdown_1": "timer",
+}
+
+# Spellings and wordings that differ between the two for the same setting.
+NAME_SYNONYMS = {
+    "behaviour": "behavior",
+    "colour": "color",
+    "power on behavior": "initial state",
+}
+
+
+class _SameDatapoint:
+    """``matcher(cloud_entity, local_entity)``: do both sit on one Tuya datapoint?
+
+    The device id is read off tuya-local's unique_ids, which is the only way to
+    know where the id ends and the datapoint begins in the cloud's, since the
+    cloud runs them together with no separator.
+    """
+
+    def __init__(self, local: Iterable[dict[str, Any]]):
+        self.device_ids = {
+            uid.split("-", 1)[0]
+            for e in local
+            if "-" in (uid := str(e.get("unique_id") or ""))
+        }
+
+    def cloud_tokens(self, entity: dict[str, Any]) -> set[str]:
+        uid = str(entity.get("unique_id") or "")
+        if not uid.startswith("tuya."):
+            return set()
+        rest = uid[len("tuya."):]
+        for device_id in self.device_ids:
+            if rest.startswith(device_id) and len(rest) > len(device_id):
+                datapoint = rest[len(device_id):]
+                alias = CLOUD_DATAPOINTS.get(datapoint)
+                return {datapoint, alias} if alias else {datapoint}
+        return set()
+
+    @staticmethod
+    def local_tokens(entity: dict[str, Any]) -> set[str]:
+        uid = str(entity.get("unique_id") or "")
+        if "-" not in uid:
+            return set()
+        domain, name = _key(entity)
+        key = uid.split("-", 1)[1]
+        if key.startswith(f"{domain}_"):
+            key = key[len(domain) + 1:]
+        # tuya-local leaves the device's own switch or light unnamed.
+        return {key, PRIMARY} if key == domain or not name else {key}
+
+    def __call__(self, cloud_entity: dict[str, Any], local_entity: dict[str, Any]) -> bool:
+        return bool(self.cloud_tokens(cloud_entity) & self.local_tokens(local_entity))
+
+    def known(self, cloud_entity: dict[str, Any], local_entity: dict[str, Any]) -> bool:
+        """Whether both datapoints could be read, so a mismatch means something."""
+        return bool(self.cloud_tokens(cloud_entity)) and bool(self.local_tokens(local_entity))
+
+
+def _normalised_name(entity: dict[str, Any]) -> str:
+    name = _key(entity)[1].replace("-", " ").replace("_", " ")
+    name = " ".join(name.split())
+    for variant, canonical in NAME_SYNONYMS.items():
+        name = name.replace(variant, canonical)
+    return name
+
+
+def _near_name_relation(cloud_entity: dict[str, Any], local_entity: dict[str, Any]) -> bool:
+    """Same name give or take spelling, or one name is the other plus a qualifier.
+
+    The qualifier rule needs at least two words in common: "Light mode" inside
+    "Indicator light mode" is the same setting, but "Power" inside "Power-on
+    behavior" is not.
+    """
+    a, b = _normalised_name(cloud_entity), _normalised_name(local_entity)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = sorted((a.split(), b.split()), key=len)
+    return len(shorter) >= 2 and " ".join(shorter) in " ".join(longer)
+
+
+def _pair_by(leftover, local, claimed, pair, related) -> list[dict[str, Any]]:
+    """Pair each leftover cloud entity whose only relative is one local entity
+    that is related to nothing else either. Returns what is still unpaired.
+
+    Both directions must be unique, so two candidates on either side are left
+    for the user to choose, never guessed at.
+    """
+    def domain(e):
+        return _key(e)[0]
+
+    open_local = [e for e in local if str(e["entity_id"]) not in claimed]
+    matches = {
+        id(c): [lo for lo in open_local if domain(lo) == domain(c) and related(c, lo)]
+        for c in leftover
+    }
+    still: list[dict[str, Any]] = []
+    for cloud_entity in leftover:
+        found = [
+            lo for lo in matches[id(cloud_entity)] if str(lo["entity_id"]) not in claimed
+        ]
+        if len(found) == 1:
+            rivals = [c for c in leftover if found[0] in matches[id(c)]]
+            if len(rivals) == 1:
+                pair(cloud_entity, found[0])
+                continue
+        still.append(cloud_entity)
+    return still
+
+
 def plan_swap(
     cloud_entities: Iterable[dict[str, Any]],
     local_entities: Iterable[dict[str, Any]],
@@ -115,10 +244,11 @@ def plan_swap(
 ) -> SwapPlan:
     """Work out which local entity should take over which cloud entity id.
 
-    Matching happens in two passes: on ``(domain, name)`` first, then on the
-    domain alone where it is unambiguous on both sides. The second pass exists
-    because the two integrations do not always name the same thing alike --
-    see below.
+    Matching happens in four passes, each pairing only where the answer is
+    unambiguous both ways: on ``(domain, name)``; on the Tuya datapoint both
+    unique_ids carry; on names that differ only in spelling or by a qualifier;
+    and finally on the domain alone. The later passes exist because the two
+    integrations do not always name the same thing alike -- see below.
 
     Disabled entities are skipped by default: tuya-local disables most of its
     auxiliary entities, and renaming something the user never enabled is churn
@@ -163,7 +293,25 @@ def plan_swap(
         else:
             leftover.append(entity)
 
-    # Second pass, by domain alone. The two integrations do not always agree on
+    # Then on what the entity *is*, not what it is called: the Tuya datapoint
+    # behind it, which both integrations write into the unique_id. Names drift
+    # ("Power-on behavior" against "Initial state"); datapoints do not.
+    same_datapoint = _SameDatapoint(local)
+    leftover = _pair_by(leftover, local, claimed, pair, same_datapoint)
+    # Then on names that differ only in spelling or by a qualifier
+    # ("Indicator light mode" against "Light mode").
+    leftover = _pair_by(leftover, local, claimed, pair, _near_name_relation)
+
+    # When both datapoints are known and differ, the two are not the same
+    # thing however alone they are in their domain: a plug's cloud "Child
+    # lock" switch and tuya-local's "Overcharge cutoff" switch were exactly
+    # that, once everything else had paired. Those are left to the user.
+    def knows_otherwise(cloud_entity, local_entity) -> bool:
+        return same_datapoint.known(cloud_entity, local_entity) and not same_datapoint(
+            cloud_entity, local_entity
+        )
+
+    # Last pass, by domain alone. The two integrations do not always agree on
     # a name for the same thing -- Tuya's cloud calls a plug's only switch
     # "Socket 1" while tuya-local leaves the primary entity unnamed -- so
     # matching on the name misses the single most common device there is.
@@ -188,7 +336,11 @@ def plan_swap(
             e for e in by_domain_local.get(domain, [])
             if str(e["entity_id"]) not in claimed
         ]
-        if len(by_domain_cloud.get(domain, [])) == 1 and len(locals_here) == 1:
+        if (
+            len(by_domain_cloud.get(domain, [])) == 1
+            and len(locals_here) == 1
+            and not knows_otherwise(entity, locals_here[0])
+        ):
             pair(entity, locals_here[0])
         else:
             plan.cloud_unmatched.append(str(entity["entity_id"]))

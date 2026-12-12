@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Moving entity ids pairs far more by itself.** It matched on the entity's
+  name, then on the domain when only one was left each side. Tuya's cloud and
+  tuya-local often name the same thing differently ("Power-on behavior" /
+  "Initial state", "Indicator light mode" / "Light mode", "Socket 1" /
+  unnamed), so on one heater plug three of six had to be paired by hand. It
+  now also matches on the Tuya datapoint both integrations write into the
+  entity's unique_id, then on names that differ only in spelling or by a
+  qualifier. Still only where the answer is unambiguous both ways.
+- **The last-resort pairing no longer joins unrelated settings.** "One left
+  on each side" paired a plug's cloud *Child lock* switch with tuya-local's
+  *Overcharge cutoff* switch once everything else had paired. Where both
+  datapoints are known and differ, they are left for you to choose.
+
 ## 0.1.32
 
 - **Devices tuya-local never discovered can be converted.** Conversion only

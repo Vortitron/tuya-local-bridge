@@ -508,3 +508,154 @@ def test_the_offer_is_ordered_the_same_way_every_time():
     first = [d["id"] for d in suggest_predecessors(_device("x", "other"), devices)]
     second = [d["id"] for d in suggest_predecessors(_device("x", "other"), devices)]
     assert first == second
+
+
+# ── pairing beyond the name ───────────────────────────────────────────────
+
+
+def reg(entity_id, uid, name=None, platform="tuya", disabled=None):
+    return {
+        "entity_id": entity_id,
+        "unique_id": uid,
+        "platform": platform,
+        "original_name": name,
+        "device_id": platform,
+        "disabled_by": disabled,
+    }
+
+
+HEATER = "bf8a155d3c67866e4ad6f7"
+
+
+class TestRealDevices:
+    """Pairs read off GamlaBio's registry, December 2026.
+
+    The office heater's plug converted with three of six entity ids left for
+    the user to pair by hand: the names differ ("Indicator light mode" /
+    "Light mode", "Power-on behavior" / "Initial state", "Socket 1" / unnamed)
+    and each domain held two on each side, so the domain fallback refused too.
+    The datapoint both unique_ids carry pairs all of them.
+    """
+
+    HEATER_CLOUD = [
+        reg("switch.heaters_socket_1", f"tuya.{HEATER}switch_1", "Socket 1"),
+        reg("switch.heaters_child_lock", f"tuya.{HEATER}child_lock", "Child lock"),
+        reg("select.heaters_indicator_light_mode", f"tuya.{HEATER}light_mode", "Indicator light mode"),
+        reg("select.heaters_power_on_behaviour", f"tuya.{HEATER}relay_status", "Power-on behavior"),
+        reg("sensor.heaters_current", f"tuya.{HEATER}cur_current", "Current"),
+        reg("sensor.heaters_power", f"tuya.{HEATER}cur_power", "Power"),
+        reg("sensor.heaters_voltage", f"tuya.{HEATER}cur_voltage", "Voltage"),
+        reg("sensor.heaters_total_energy", f"tuya.{HEATER}add_ele", "Total energy"),
+    ]
+    HEATER_LOCAL = [
+        reg("switch.heaters", f"{HEATER}-switch_outlet", None, "tuya_local"),
+        reg("switch.heaters_overcharge_cutoff", f"{HEATER}-switch_overcharge_cutoff", "Overcharge cutoff", "tuya_local"),
+        reg("lock.heaters_child_lock", f"{HEATER}-lock_child_lock", "Child lock", "tuya_local"),
+        reg("select.heaters_light_mode", f"{HEATER}-select_light_mode", "Light mode", "tuya_local"),
+        reg("select.heaters_initial_state", f"{HEATER}-select_initial_state", "Initial state", "tuya_local"),
+        reg("sensor.heaters_current_2", f"{HEATER}-sensor_current", "Current", "tuya_local"),
+        reg("sensor.heaters_power_2", f"{HEATER}-sensor_power", "Power", "tuya_local"),
+        reg("sensor.heaters_voltage_2", f"{HEATER}-sensor_voltage", "Voltage", "tuya_local"),
+        reg("binary_sensor.heaters_problem", f"{HEATER}-binary_sensor_problem", "Problem", "tuya_local"),
+        reg("time.heaters_timer", f"{HEATER}-time_timer", "Timer", "tuya_local"),
+    ]
+
+    def test_the_office_heater_pairs_without_help(self):
+        plan = plan_swap(self.HEATER_CLOUD, self.HEATER_LOCAL)
+        pairs = {p.cloud_entity_id: p.local_entity_id for p in plan.pairs}
+
+        assert pairs == {
+            "switch.heaters_socket_1": "switch.heaters",
+            "select.heaters_indicator_light_mode": "select.heaters_light_mode",
+            "select.heaters_power_on_behaviour": "select.heaters_initial_state",
+            "sensor.heaters_current": "sensor.heaters_current_2",
+            "sensor.heaters_power": "sensor.heaters_power_2",
+            "sensor.heaters_voltage": "sensor.heaters_voltage_2",
+        }
+        # Nothing local for these: tuya-local made the child lock a lock, and
+        # this plug has no energy counter locally. Left alone, not forced.
+        assert plan.cloud_unmatched == [
+            "sensor.heaters_total_energy",
+            "switch.heaters_child_lock",
+        ]
+
+    def test_energy_and_the_main_switch_on_a_metering_plug(self):
+        plug = "bf445cbcf532f76f70zb7g"
+        cloud = [
+            reg("switch.plug_socket_1", f"tuya.{plug}switch_1", "Socket 1"),
+            reg("switch.plug_child_lock", f"tuya.{plug}child_lock", "Child Lock"),
+            reg("sensor.airfry_total_energy", f"tuya.{plug}add_ele", "Total Energy"),
+        ]
+        local = [
+            reg("switch.smartplug", f"{plug}-switch_outlet", None, "tuya_local"),
+            reg("switch.smartplug_overcharge", f"{plug}-switch_overcharge_protection", "Overcharge protection", "tuya_local"),
+            reg("sensor.smartplug_energy", f"{plug}-sensor_energy", "Energy", "tuya_local"),
+        ]
+        pairs = {p.cloud_entity_id: p.local_entity_id for p in plan_swap(cloud, local).pairs}
+
+        assert pairs == {
+            "switch.plug_socket_1": "switch.smartplug",
+            "sensor.airfry_total_energy": "sensor.smartplug_energy",
+        }
+
+    def test_a_two_gang_switch_keeps_its_gangs_straight(self):
+        dev = "bf2d4fc9fa9f9e0b28lrkv"
+        cloud = [
+            reg("switch.ice_1", f"tuya.{dev}switch_1", "Switch 1 (cloud)"),
+            reg("switch.ice_2", f"tuya.{dev}switch_2", "Switch 2 (cloud)"),
+        ]
+        local = [
+            reg("switch.ice_local_2", f"{dev}-switch_switch_2", "Switch 2", "tuya_local"),
+            reg("switch.ice_local_1", f"{dev}-switch_switch_1", "Switch 1", "tuya_local"),
+        ]
+        pairs = {p.cloud_entity_id: p.local_entity_id for p in plan_swap(cloud, local).pairs}
+
+        assert pairs == {"switch.ice_1": "switch.ice_local_1", "switch.ice_2": "switch.ice_local_2"}
+
+    def test_a_bulb_pairs_on_switch_led(self):
+        dev = "bff5a137777aed5ea0ilxh"
+        cloud = [reg("light.flood", f"tuya.{dev}switch_led", "Flood (cloud)")]
+        local = [
+            reg("light.flood_local", f"{dev}-light", None, "tuya_local"),
+            reg("light.flood_local_night", f"{dev}-light_night", "Night light", "tuya_local"),
+        ]
+        (pair,) = plan_swap(cloud, local).pairs
+        assert pair.local_entity_id == "light.flood_local"
+
+
+class TestStillNoGuessing:
+    def test_two_unnamed_local_switches_are_left_to_the_user(self):
+        dev = "bf0000000000000000abcd"
+        cloud = [reg("switch.c", f"tuya.{dev}switch_1", "Socket 1")]
+        local = [
+            reg("switch.a", f"{dev}-switch_outlet", None, "tuya_local"),
+            reg("switch.b", f"{dev}-switch_usb", None, "tuya_local"),
+        ]
+        plan = plan_swap(cloud, local)
+        assert plan.pairs == []
+        assert plan.cloud_unmatched == ["switch.c"]
+
+    def test_one_shared_word_is_not_the_same_setting(self):
+        # "Power" is inside "Power-on behavior"; they are nothing alike.
+        cloud = [
+            ent("select.p", "Power-on behavior"),
+            ent("select.q", "Mode"),
+        ]
+        local = [ent("select.x", "Power"), ent("select.y", "Speed")]
+        plan = plan_swap(cloud, local)
+        assert plan.pairs == []
+
+    def test_a_qualified_name_pairs_without_any_unique_id(self):
+        # SmartThings-fronted devices carry no Tuya datapoint, only names.
+        cloud = [
+            ent("select.a", "Indicator light mode"),
+            ent("select.b", "Power-on behaviour"),
+        ]
+        local = [ent("select.x", "Light mode"), ent("select.y", "Initial state")]
+        pairs = {p.cloud_entity_id: p.local_entity_id for p in plan_swap(cloud, local).pairs}
+        assert pairs == {"select.a": "select.x", "select.b": "select.y"}
+
+    def test_a_qualifier_shared_by_two_is_ambiguous(self):
+        cloud = [ent("select.a", "Light mode")]
+        local = [ent("select.x", "Indicator light mode"), ent("select.y", "Backlight light mode")]
+        assert plan_swap(cloud, local).pairs == []
