@@ -1892,7 +1892,7 @@ def _render_status(
         # owner knows its address, the key we hold is all tuya-local needs.
         typable = [c for c in result.cloud_only if c.convertible]
         rows = "".join(
-            f"<tr><td>"
+            "<tr><td>"
             + (
                 f'<input type="checkbox" name="device" value="{_esc(c.id)}">'
                 if c.convertible

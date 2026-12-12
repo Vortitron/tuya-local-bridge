@@ -109,14 +109,14 @@ def test_a_device_with_no_discovery_flow_gets_a_setup_started_for_it(rig):
 
 
 def test_an_undiscovered_device_converts_at_the_address_typed_for_it(rig):
-    client, state, ha = rig
+    client, state, _ha = rig
     client.post("/convert", data={"device": "far", "addr__far": "10.0.20.7"})
 
     assert state["converted"] == [("far", "10.0.20.7", "manual1")]
 
 
 def test_the_typed_address_survives_the_type_choice(rig):
-    client, state, ha = rig
+    client, state, _ha = rig
     state["outcome"] = "needs_type"
     body = client.post(
         "/convert", data={"device": "far", "addr__far": "10.0.20.7"}
