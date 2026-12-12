@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.33
 
 - **A power cut heals itself.** Switching a house's power feed dropped a
   dozen devices, which came back on new addresses. The heal pass an hour
@@ -11,8 +11,12 @@
 - **Healing starts when devices go dark, not hours later.** The bridge asks
   Home Assistant once a minute (one template render) whether any converted
   device has gone wholly unavailable, and looks for it on the network a
-  minute later. A device that stays dark is looked for less and less often,
-  up to the heal interval; a device newly gone dark gets the short wait again.
+  minute later, then after 2, 4 and 8 minutes, then every 10 minutes for as
+  long as it stays dark. So a lamp unplugged for a week is found within ten
+  minutes of being plugged in, wherever DHCP puts it. A look is cheap: it
+  listens for broadcasts, and only opens tuya-local's settings for dark
+  devices it actually hears, so a device that is simply off costs no Home
+  Assistant calls at all. The busy subnet probe is never used for this.
 - **Heal passes show in the add-on log**, including what each repair changed.
   At the old log level a successful repair left no trace.
 - **Moving entity ids pairs far more by itself.** It matched on the entity's

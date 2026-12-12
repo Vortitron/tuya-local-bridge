@@ -393,9 +393,15 @@ class OutageTrigger:
     pass waits ``first_delay`` for things to come back, and each pass that
     leaves the same devices dark doubles the wait, up to ``max_delay``. A
     device newly gone dark starts the clock again; nothing dark resets it.
+
+    The cap is a promise, not a tuning knob: a device unplugged for a week and
+    plugged in on a new address is found within ``max_delay``. It can be short
+    because a look that hears none of the dark devices costs one passive
+    listen (see ``only`` in the web app's heal pass) and no Home Assistant
+    calls at all.
     """
 
-    def __init__(self, first_delay: float = 60, max_delay: float = 3600):
+    def __init__(self, first_delay: float = 60, max_delay: float = 600):
         self.first_delay = first_delay
         self.max_delay = max_delay
         self._dark: frozenset[str] = frozenset()

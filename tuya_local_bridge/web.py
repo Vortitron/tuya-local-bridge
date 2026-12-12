@@ -55,9 +55,14 @@ class ScanUnavailable(RuntimeError):
 
 
 # How often to ask Home Assistant whether any converted device has gone dark,
-# and how long to give a device that just dropped before the first look.
+# how long to give a device that just dropped before the first look, and the
+# longest gap between looks while it stays dark. The cap is what decides how
+# soon a lamp unplugged for a week is found once it is plugged in somewhere
+# new; a look that hears none of the dark devices costs one passive listen
+# and nothing else, so ten minutes is cheap.
 OUTAGE_POLL_SECONDS = 60
 OUTAGE_FIRST_DELAY = 60
+OUTAGE_MAX_DELAY = 600
 
 # How long a key can go unconfirmed before the page offers to refresh it.
 # Long enough not to nag, short enough to notice before a re-pairing is
@@ -568,7 +573,7 @@ def create_app(
                 _start_scan()
             if time.time() > deadline:
                 raise ScanUnavailable("the scan did not finish in time")
-            time.sleep(0.2)
+            time.sleep(0.05)
 
     def discovery(force_scan: bool = False, deep: bool = False, fresh: bool = False):
         """(devices, flow_id_by_device_id, converted_ids).
@@ -1003,7 +1008,7 @@ def create_app(
 
     heal_lock = threading.Lock()
 
-    def _heal_once(reason: str = "scheduled") -> int:
+    def _heal_once(reason: str = "scheduled", only: set[str] | None = None) -> int:
         """Re-sync any converted entry whose address, key or protocol moved.
 
         This has to run here rather than anywhere else: converting a device
@@ -1012,6 +1017,11 @@ def create_app(
         outside, drift detection reports "nothing has drifted" for exactly the
         devices it exists to fix.
 
+        ``only`` narrows the pass to those Tuya ids -- the devices that went
+        dark -- and makes it cheap: it listens first, and touches Home
+        Assistant only for the ones it actually hears. A device that is simply
+        unplugged costs one passive scan per look.
+
         Returns how many entries were repaired. One pass at a time: the
         schedule and the outage watcher can both ask at once.
         """
@@ -1019,11 +1029,11 @@ def create_app(
             logger.debug("auto-heal: a pass is already running")
             return 0
         try:
-            return _heal_pass(reason)
+            return _heal_pass(reason, only)
         finally:
             heal_lock.release()
 
-    def _heal_pass(reason: str) -> int:
+    def _heal_pass(reason: str, only: set[str] | None = None) -> int:
         from .heal import (
             DirectOptionsFlowClient,
             HealError,
@@ -1043,17 +1053,34 @@ def create_app(
         # Vendor-account devices included: their key cannot be re-fetched
         # without the password, but their address and protocol drift like
         # anything else, and those are the parts healing can put right.
-        cloud_devices = cloud_inventory()
         try:
-            lan_devices, _flows, _converted = discovery(fresh=True)
+            if only is None:
+                lan_devices, _flows, _converted = discovery(fresh=True)
+            else:
+                # Converted devices have no discovery flow left, so Home
+                # Assistant's discovery adds nothing here: the scan alone.
+                lan_devices = lan_scan_fresh()
         except ScanUnavailable as exc:
             # An old scan is worse than none: it says nothing has moved.
             logger.warning("auto-heal (%s) skipped: %s", reason, exc)
             return 0
-        store = ProvenanceStore(store_path)
 
+        if only is not None:
+            heard = {d.id for d in lan_devices if d.id in only and d.ip}
+            if not heard:
+                logger.debug(
+                    "auto-heal (%s): none of the %d dark device(s) is broadcasting",
+                    reason,
+                    len(only),
+                )
+                return 0
+
+        cloud_devices = cloud_inventory()
+        store = ProvenanceStore(store_path)
         registry = ha_discovery.device_registry_direct(ha_url, ha_token)
         entry_ids = entry_ids_for_devices(registry)
+        if only is not None:
+            entry_ids = {k: v for k, v in entry_ids.items() if k in heard}
         client = DirectOptionsFlowClient(ha_url, ha_token)
         # Compare against what each entry actually holds, not the store: the
         # store has already been told every new address by the page's own
@@ -1096,14 +1123,21 @@ def create_app(
                 logger.exception("auto-heal pass failed")
             time.sleep(interval)
 
+    dark_cache: dict[str, Any] = {"ha_ids": frozenset(), "tuya_ids": set()}
+
     def _dark_devices() -> set[str]:
-        """Tuya ids of converted devices Home Assistant can no longer reach."""
+        """Tuya ids of converted devices Home Assistant can no longer reach.
+
+        Runs every minute, so the registry -- hundreds of devices on a real
+        house -- is only fetched when the set of dark devices changes.
+        """
         from .heal import dark_device_ids, tuya_ids_for
 
-        dark = dark_device_ids(ha_url or "", ha_token or "")
-        if not dark:
-            return set()
-        return tuya_ids_for(ha_discovery.device_registry_direct(ha_url, ha_token), dark)
+        dark = frozenset(dark_device_ids(ha_url or "", ha_token or ""))
+        if dark != dark_cache["ha_ids"]:
+            registry = ha_discovery.device_registry_direct(ha_url, ha_token) if dark else []
+            dark_cache.update(ha_ids=dark, tuya_ids=tuya_ids_for(registry, dark))
+        return set(dark_cache["tuya_ids"])
 
     def _watch_once(trigger, now: float | None = None) -> bool:
         """Heal if devices have gone dark and it is time; True if a pass ran."""
@@ -1115,7 +1149,7 @@ def create_app(
             "%d tuya-local device(s) unavailable; looking for them on the network",
             len(dark),
         )
-        _heal_once("devices unavailable")
+        _heal_once("devices unavailable", only=dark)
         trigger.healed(clock())
         return True
 
@@ -1123,8 +1157,7 @@ def create_app(
         from .heal import OutageTrigger
 
         trigger = OutageTrigger(
-            first_delay=OUTAGE_FIRST_DELAY,
-            max_delay=max(heal_interval_hours * 3600, OUTAGE_FIRST_DELAY),
+            first_delay=OUTAGE_FIRST_DELAY, max_delay=OUTAGE_MAX_DELAY
         )
         while True:
             time.sleep(OUTAGE_POLL_SECONDS)

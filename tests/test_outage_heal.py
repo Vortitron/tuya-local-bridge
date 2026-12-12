@@ -21,13 +21,20 @@ from tuya_local_bridge.heal import OutageTrigger, tuya_ids_for  # noqa: E402
 from tuya_local_bridge.models import CloudDevice, LanDevice  # noqa: E402
 
 BULB = "bf1ca00f2963c8dab2mvya"
+LAMP = "bf9986ce08f32502cbglz1"  # converted too, and fine throughout
 BEFORE, AFTER = "192.168.1.172", "192.168.1.171"
+LAMP_IP = "192.168.1.50"
 REGISTRY = [
     {
         "id": "ha-gold-1",
         "config_entries": ["entry-gold-1"],
         "identifiers": [["tuya_local", BULB]],
-    }
+    },
+    {
+        "id": "ha-lamp",
+        "config_entries": ["entry-lamp"],
+        "identifiers": [["tuya_local", LAMP]],
+    },
 ]
 
 
@@ -43,15 +50,22 @@ class _OptionsFlows:
         self.network = network
         self.submitted: list[dict] = []
         self.aborted: list[str] = []
+        self.opened: list[str] = []
 
     def start_options_flow(self, entry_id):
+        self.opened.append(entry_id)
         return {
             "type": "form",
             "flow_id": f"flow-{len(self.aborted) + len(self.submitted)}",
             "step_id": "user",
             "data_schema": [
                 {"name": "local_key", "default": "k"},
-                {"name": "host", "default": self.network["configured"]},
+                {
+                    "name": "host",
+                    "default": LAMP_IP
+                    if entry_id == "entry-lamp"
+                    else self.network["configured"],
+                },
                 {"name": "protocol_version", "default": "3.3"},
                 {"name": "poll_only", "default": False},
             ],
@@ -71,7 +85,13 @@ class _OptionsFlows:
 
 @pytest.fixture
 def house(tmp_path, monkeypatch):
-    network = {"broadcasting": BEFORE, "configured": BEFORE, "dark": set(), "scans": 0}
+    network = {
+        "broadcasting": BEFORE,
+        "configured": BEFORE,
+        "dark": set(),
+        "scans": 0,
+        "registry_reads": 0,
+    }
     flows = _OptionsFlows(network)
 
     (tmp_path / "session.json").write_text("{}")
@@ -83,9 +103,11 @@ def house(tmp_path, monkeypatch):
     monkeypatch.setattr(
         web.ha_discovery, "converted_from_home_assistant", lambda *a, **k: {BULB}
     )
-    monkeypatch.setattr(
-        web.ha_discovery, "device_registry_direct", lambda *a, **k: REGISTRY
-    )
+    def registry(*a, **k):
+        network["registry_reads"] += 1
+        return REGISTRY
+
+    monkeypatch.setattr(web.ha_discovery, "device_registry_direct", registry)
     monkeypatch.setattr(heal, "DirectOptionsFlowClient", lambda *a, **k: flows)
     monkeypatch.setattr(
         heal, "dark_device_ids", lambda *a, **k: set(network["dark"])
@@ -93,7 +115,10 @@ def house(tmp_path, monkeypatch):
 
     def scan(seconds, *, force_subnet_scan=False):
         network["scans"] += 1
-        return [LanDevice(id=BULB, ip=network["broadcasting"], version="3.3")]
+        heard = [LanDevice(id=LAMP, ip=LAMP_IP, version="3.3")]
+        if network["broadcasting"]:
+            heard.append(LanDevice(id=BULB, ip=network["broadcasting"], version="3.3"))
+        return heard
 
     monkeypatch.setattr(web.discovery_mod, "scan", scan)
 
@@ -229,3 +254,56 @@ def test_dark_devices_reads_one_template(monkeypatch):
     assert heal.dark_device_ids("http://supervisor/core", "t") == {"ha-gold-1", "ha-bulb-2"}
     assert calls[0][0] == "http://supervisor/core/api/template"
     assert "integration_entities('tuya_local')" in calls[0][1]
+
+
+def test_an_unplugged_device_costs_a_listen_and_nothing_else(house):
+    """Retrying for a lamp that is simply off must not churn Home Assistant."""
+    bridge, network, flows = house
+    trigger = OutageTrigger(first_delay=0)
+    network["broadcasting"] = None  # unplugged: nothing to hear
+    network["dark"] = {"ha-gold-1"}
+
+    bridge["watch_once"](trigger, now=1000)
+    reads_after_noticing = network["registry_reads"]
+    bridge["watch_once"](trigger, now=5000)
+
+    assert network["scans"] == 2
+    assert flows.opened == [], "no settings forms opened for a device nobody can hear"
+    assert network["registry_reads"] == reads_after_noticing, (
+        "the registry is read once when the device goes dark, not every look"
+    )
+
+
+def test_a_look_only_touches_the_dark_devices_it_hears(house):
+    bridge, network, flows = house
+    trigger = OutageTrigger(first_delay=0)
+    network["broadcasting"] = AFTER
+    network["dark"] = {"ha-gold-1"}
+
+    bridge["watch_once"](trigger, now=1000)
+
+    assert flows.opened == ["entry-gold-1", "entry-gold-1"], (
+        "read the dark bulb's settings, then repair it; leave the working lamp alone"
+    )
+    assert network["configured"] == AFTER
+
+
+def test_a_device_plugged_in_after_a_day_is_found_within_ten_minutes(house):
+    """However long it was off: the back-off is capped, not open-ended."""
+    bridge, network, _flows = house
+    trigger = OutageTrigger()  # the defaults the add-on runs with
+    network["broadcasting"] = None
+    network["dark"] = {"ha-gold-1"}
+
+    now = 0
+    while now < 24 * 3600:  # a day unplugged, watched every minute
+        bridge["watch_once"](trigger, now=now)
+        now += 60
+    network["broadcasting"] = AFTER  # plugged in, on a new address
+    plugged_in = now
+    while network["configured"] != AFTER and now < plugged_in + 3600:
+        bridge["watch_once"](trigger, now=now)
+        now += 60
+
+    assert network["configured"] == AFTER
+    assert now - plugged_in <= 11 * 60
